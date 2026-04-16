@@ -19,11 +19,12 @@ Migrate WordPress content (posts, pages, media, taxonomies, custom fields) to Di
 
 ## Bundled Resources
 
-This skill ships with ready-to-use scripts and templates:
+This skill ships with ready-to-use scripts, templates, and an installer:
 
 ```
 wp-to-directus/
 ├── SKILL.md
+├── setup.sh                    # Idempotent installer — copies files into project
 ├── scripts/
 │   ├── migrate.sh              # Directus schema creation (bash + curl)
 │   ├── wp_to_directus.py       # Content migration (authors, posts, pages, M2M)
@@ -35,17 +36,15 @@ wp-to-directus/
 
 **Setup for a new project:**
 
+Run the bundled installer from your project root:
+
 ```bash
-# 1. Copy templates to your project root:
-cp .claude/skills/wp-to-directus/templates/docker-compose.yml ./
-cp .claude/skills/wp-to-directus/templates/.env.example ./.env
-# Edit .env: change passwords and DIRECTUS_ADMIN_TOKEN
-
-# 2. Copy scripts to your project:
-cp -r .claude/skills/wp-to-directus/scripts ./
-
-# 3. Start stack and migrate (see Running the Migration below)
+bash .claude/skills/wp-to-directus/setup.sh
 ```
+
+This copies `docker-compose.yml`, `.env` (from `.env.example`), `scripts/`, and `.mcp.json` into your project. Skips any file that already exists (idempotent). Then edit `.env` to set passwords and `DIRECTUS_ADMIN_TOKEN`.
+
+If the skill is installed globally at `~/.claude/skills/wp-to-directus/`, replace path accordingly.
 
 ## Prerequisites
 
