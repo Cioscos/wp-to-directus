@@ -68,6 +68,16 @@ SELECT JSON_OBJECT('content', post_content, 'excerpt', post_excerpt)
 FROM wp_posts WHERE ID=<id>;
 ```
 
+### `--raw` flag required to avoid double-escape
+MySQL's `--batch` mode escapes backslashes in output by default. JSON_OBJECT output already contains `\n` (2 chars) as JSON escape for newlines. Without `--raw`, MySQL escapes those backslashes again, producing `\\n` (3 chars) in stdout. Python `json.loads` then interprets `\\n` as literal `\n` (backslash+n, 2 chars), not a real newline. Result: migrated content has visible `\n` text instead of line breaks.
+
+**Fix:** Always use `--batch --raw` together when piping JSON output:
+```bash
+mysql --skip-column-names --batch --raw -e "SELECT JSON_OBJECT(...)"
+```
+
+Do NOT migrate content via bash tab-separated pipelines — even with `--raw`, shell word-splitting on multi-line HTML is fragile. Use Python scripts with `subprocess` + `json.loads` for content migration. Reserve bash/curl for schema creation and simple count queries.
+
 ### Python on Windows: encoding and buffering
 - Always set `PYTHONUNBUFFERED=1` and `PYTHONIOENCODING=utf-8`
 - Call `sys.stdout.reconfigure(encoding="utf-8")` at script start
@@ -111,10 +121,10 @@ All on shared network `cms_migration_net` so Directus can reach WordPress for me
 ## Running the Migration
 
 ### Phase 1: Schema creation (bash + curl)
-Use `scripts/migrate.sh` for creating Directus collections. Bash/curl handles the large JSON collection definitions reliably.
+Use `scripts/migrate.sh` for creating Directus collections **only** — collections, fields, M2M junctions, and relations. Bash/curl handles the large JSON collection definitions reliably. **Do not migrate content here** (see `--raw` pitfall above).
 
 ### Phase 2: Data migration (Python)
-Use `scripts/wp_to_directus.py` for migrating actual content. Python handles HTML escaping and JSON construction correctly.
+Use `scripts/wp_to_directus.py` for migrating all actual content (authors, categories, tags, media, posts, pages, relationships). Python handles HTML escaping and JSON construction correctly via `subprocess` + `json.loads` on MySQL JSON_OBJECT output.
 
 ```bash
 # Full migration from scratch:
