@@ -125,6 +125,154 @@ def migrate_media(dc, mc, state):
     print(f"  = {new_count} imported, {len(titles)} total in Directus")
 
 
+def _meta_value(mc, post_id, key):
+    rows = mc.query(
+        f"SELECT meta_value FROM wp_postmeta WHERE post_id={post_id} "
+        f"AND meta_key='{key}' LIMIT 1;"
+    )
+    return rows[0][0] if rows else None
+
+
+def migrate_posts(dc, mc, ms, state):
+    print("=== Posts ===")
+    _rebuild_map(dc, ms, "posts")
+    _rebuild_map(dc, ms, "authors")
+
+    files = dc.get("/files?fields=id,title&limit=-1") or []
+    titles = {f["title"]: f["id"] for f in files if f.get("title")}
+
+    rows = mc.query(
+        "SELECT ID, post_author, post_date, post_title, post_name, "
+        "post_status, post_modified FROM wp_posts "
+        "WHERE post_type='post' AND post_status IN ('publish','draft') "
+        "ORDER BY ID;"
+    )
+
+    st = state.load()
+    done = st["migrate_subphase"]["posts_done_count"]
+
+    for i, row in enumerate(rows):
+        wp_id = int(row[0])
+        if ms.get("posts", wp_id):
+            continue
+        if i < done:
+            continue
+
+        content = mc.query_json(
+            f"SELECT JSON_OBJECT('c', post_content, 'e', post_excerpt) "
+            f"FROM wp_posts WHERE ID={wp_id};"
+        )
+        status = "published" if row[5] == "publish" else "draft"
+        author_id = ms.get("authors", int(row[1]))
+
+        thumb = _meta_value(mc, wp_id, "_thumbnail_id")
+        featured = None
+        if thumb:
+            t_rows = mc.query(
+                f"SELECT post_title FROM wp_posts WHERE ID={int(thumb)};"
+            )
+            if t_rows and t_rows[0][0] in titles:
+                featured = titles[t_rows[0][0]]
+
+        data = {
+            "title": row[3], "slug": row[4],
+            "content": content.get("c", "") or "",
+            "excerpt": content.get("e") or None,
+            "status": status,
+            "published_date": row[2],
+            "modified_date": row[6],
+            "author": author_id,
+            "wp_original_id": wp_id,
+        }
+        if featured:
+            data["featured_image"] = featured
+
+        extra = {}
+        for key in ("source_url", "reading_time", "difficulty_level", "is_featured"):
+            v = _meta_value(mc, wp_id, key)
+            if v is not None:
+                extra[key] = v
+        if extra:
+            data["extra_meta"] = extra
+
+        try:
+            d = dc.post("/items/posts", data)
+            if d:
+                ms.put("posts", wp_id, d["id"])
+                print(f"  + {row[3]} (WP:{wp_id} -> D:{d['id']}) [{status}]")
+        except RuntimeError as e:
+            state.append_error(phase="migrate", subphase="posts",
+                               wp_id=wp_id, error=str(e)[:200], retries=3)
+            print(f"  X {row[3]} (WP:{wp_id}) FAILED: {str(e)[:80]}")
+
+        st2 = state.load()
+        st2["migrate_subphase"]["posts_done_count"] = i + 1
+        state.save(st2)
+
+
+def migrate_pages(dc, mc, ms, state):
+    print("=== Pages ===")
+    _rebuild_map(dc, ms, "pages")
+    _rebuild_map(dc, ms, "authors")
+
+    rows = mc.query(
+        "SELECT ID, post_author, post_date, post_title, post_name, "
+        "post_status, menu_order, post_parent FROM wp_posts "
+        "WHERE post_type='page' AND post_status IN ('publish','draft') "
+        "ORDER BY ID;"
+    )
+
+    parents = {}
+    st = state.load()
+    done = st["migrate_subphase"]["pages_done_count"]
+
+    for i, row in enumerate(rows):
+        wp_id = int(row[0])
+        parents[wp_id] = int(row[7]) if row[7] else 0
+        if ms.get("pages", wp_id):
+            continue
+        if i < done:
+            continue
+        content = mc.query_json(
+            f"SELECT JSON_OBJECT('c', post_content) FROM wp_posts WHERE ID={wp_id};"
+        )
+        status = "published" if row[5] == "publish" else "draft"
+        data = {
+            "title": row[3], "slug": row[4],
+            "content": content.get("c", "") or "",
+            "status": status, "published_date": row[2],
+            "author": ms.get("authors", int(row[1])),
+            "menu_order": int(row[6]) if row[6] else 0,
+            "wp_original_id": wp_id,
+        }
+        try:
+            d = dc.post("/items/pages", data)
+            if d:
+                ms.put("pages", wp_id, d["id"])
+                print(f"  + {row[3]} (WP:{wp_id} -> D:{d['id']}) [{status}]")
+        except RuntimeError as e:
+            state.append_error(phase="migrate", subphase="pages",
+                               wp_id=wp_id, error=str(e)[:200], retries=3)
+
+        st2 = state.load()
+        st2["migrate_subphase"]["pages_done_count"] = i + 1
+        state.save(st2)
+
+    # parent pass
+    print("  -- parent references --")
+    for wp_id, wp_parent in parents.items():
+        if wp_parent > 0:
+            d_page = ms.get("pages", wp_id)
+            d_parent = ms.get("pages", wp_parent)
+            if d_page and d_parent:
+                try:
+                    dc.patch(f"/items/pages/{d_page}", {"parent_page": d_parent})
+                    print(f"  + Page D:{d_page} -> Parent D:{d_parent}")
+                except RuntimeError as e:
+                    state.append_error(phase="migrate", subphase="pages_parents",
+                                       wp_id=wp_id, error=str(e)[:200], retries=3)
+
+
 def build_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--state-file", required=True)
@@ -157,6 +305,8 @@ def main():
     migrate_taxonomy(dc, mc, ms, state, "category", "categories", "categories_done")
     migrate_taxonomy(dc, mc, ms, state, "post_tag", "tags", "tags_done")
     migrate_media(dc, mc, state)
+    migrate_posts(dc, mc, ms, state)
+    migrate_pages(dc, mc, ms, state)
 
     # remaining phases added in next tasks
 
