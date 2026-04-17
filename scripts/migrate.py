@@ -273,6 +273,50 @@ def migrate_pages(dc, mc, ms, state):
                                        wp_id=wp_id, error=str(e)[:200], retries=3)
 
 
+def migrate_custom_post_types(dc, mc, ms, state, discovery):
+    print("=== Custom post_types ===")
+    st = state.load()
+    done_list = set(st["migrate_subphase"]["custom_types_done"])
+    for cpt in discovery.get("custom_post_types", []):
+        post_type = cpt["post_type"]
+        if post_type in done_list:
+            continue
+        collection = _pluralize(post_type)
+        _rebuild_map(dc, ms, collection)
+        rows = mc.query(
+            "SELECT ID, post_author, post_date, post_title, post_name, post_status "
+            f"FROM wp_posts WHERE post_type='{post_type}' "
+            f"AND post_status IN ('publish','draft') ORDER BY ID;"
+        )
+        for row in rows:
+            wp_id = int(row[0])
+            if ms.get(collection, wp_id):
+                continue
+            content = mc.query_json(
+                f"SELECT JSON_OBJECT('c', post_content) FROM wp_posts WHERE ID={wp_id};"
+            )
+            data = {
+                "title": row[3], "slug": row[4],
+                "content": content.get("c", "") or "",
+                "status": "published" if row[5] == "publish" else "draft",
+                "published_date": row[2],
+                "author": ms.get("authors", int(row[1])),
+                "wp_original_id": wp_id,
+            }
+            try:
+                d = dc.post(f"/items/{collection}", data)
+                if d:
+                    ms.put(collection, wp_id, d["id"])
+                    print(f"  + [{collection}] {row[3]} WP:{wp_id} -> D:{d['id']}")
+            except RuntimeError as e:
+                state.append_error(phase="migrate", subphase=f"custom:{post_type}",
+                                   wp_id=wp_id, error=str(e)[:200], retries=3)
+        done_list.add(post_type)
+        st2 = state.load()
+        st2["migrate_subphase"]["custom_types_done"] = sorted(done_list)
+        state.save(st2)
+
+
 def build_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--state-file", required=True)
@@ -307,6 +351,10 @@ def main():
     migrate_media(dc, mc, state)
     migrate_posts(dc, mc, ms, state)
     migrate_pages(dc, mc, ms, state)
+
+    import json
+    discovery = json.loads(Path(args.discovery_file).read_text(encoding="utf-8"))
+    migrate_custom_post_types(dc, mc, ms, state, discovery)
 
     # remaining phases added in next tasks
 
