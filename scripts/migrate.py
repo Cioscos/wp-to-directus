@@ -317,6 +317,78 @@ def migrate_custom_post_types(dc, mc, ms, state, discovery):
         state.save(st2)
 
 
+def _junction_exists(dc, junction, parent_id, related_id, parent_field, related_field):
+    q = (f"/items/{junction}"
+         f"?filter[{parent_field}][_eq]={parent_id}"
+         f"&filter[{related_field}][_eq]={related_id}&limit=1")
+    got = dc.get(q) or []
+    return len(got) > 0
+
+
+def migrate_relationships(dc, mc, ms, state, discovery):
+    if state.load()["migrate_subphase"]["relationships_done"]:
+        print("=== Relationships: skip (done) ==="); return
+    print("=== Post-Category ===")
+    rows = mc.query(
+        "SELECT tr.object_id, tt.term_id FROM wp_term_relationships tr "
+        "JOIN wp_term_taxonomy tt ON tr.term_taxonomy_id = tt.term_taxonomy_id "
+        "WHERE tt.taxonomy='category' AND tr.object_id IN "
+        "(SELECT ID FROM wp_posts WHERE post_type='post' "
+        "AND post_status IN ('publish','draft'));"
+    )
+    for r in rows:
+        dp = ms.get("posts", int(r[0]))
+        dc_ = ms.get("categories", int(r[1]))
+        if dp and dc_ and not _junction_exists(dc, "posts_categories", dp, dc_,
+                                               "posts_id", "categories_id"):
+            dc.post("/items/posts_categories",
+                    {"posts_id": dp, "categories_id": dc_})
+            print(f"  + Post D:{dp} -> Cat D:{dc_}")
+
+    print("=== Post-Tag ===")
+    rows = mc.query(
+        "SELECT tr.object_id, tt.term_id FROM wp_term_relationships tr "
+        "JOIN wp_term_taxonomy tt ON tr.term_taxonomy_id = tt.term_taxonomy_id "
+        "WHERE tt.taxonomy='post_tag' AND tr.object_id IN "
+        "(SELECT ID FROM wp_posts WHERE post_type='post' "
+        "AND post_status IN ('publish','draft'));"
+    )
+    for r in rows:
+        dp = ms.get("posts", int(r[0]))
+        dt = ms.get("tags", int(r[1]))
+        if dp and dt and not _junction_exists(dc, "posts_tags", dp, dt,
+                                              "posts_id", "tags_id"):
+            dc.post("/items/posts_tags", {"posts_id": dp, "tags_id": dt})
+            print(f"  + Post D:{dp} -> Tag D:{dt}")
+
+    # custom taxonomies junctions
+    for tax in discovery.get("custom_taxonomies", []):
+        coll = _pluralize(tax)
+        _rebuild_map(dc, ms, coll)
+        junction = f"posts_{coll}"
+        rows = mc.query(
+            "SELECT tr.object_id, tt.term_id FROM wp_term_relationships tr "
+            "JOIN wp_term_taxonomy tt ON tr.term_taxonomy_id = tt.term_taxonomy_id "
+            f"WHERE tt.taxonomy='{tax}';"
+        )
+        for r in rows:
+            dp = ms.get("posts", int(r[0]))
+            dx = ms.get(coll, int(r[1]))
+            if dp and dx and not _junction_exists(
+                dc, junction, dp, dx, "posts_id", f"{coll}_id"
+            ):
+                dc.post(f"/items/{junction}",
+                        {"posts_id": dp, f"{coll}_id": dx})
+                print(f"  + Post D:{dp} -> {coll} D:{dx}")
+
+    st = state.load()
+    st["migrate_subphase"]["relationships_done"] = True
+    st["checkpoints"]["migrate_done"] = True
+    st["phase"] = "verify"
+    state.save(st)
+    print("  + relationships_done, phase=verify")
+
+
 def build_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--state-file", required=True)
@@ -355,11 +427,7 @@ def main():
     import json
     discovery = json.loads(Path(args.discovery_file).read_text(encoding="utf-8"))
     migrate_custom_post_types(dc, mc, ms, state, discovery)
-
-    # remaining phases added in next tasks
-
-    # mark done only when all subphases done (updated in later tasks)
-    print("Task 9 subset complete — see later tasks for media/posts/pages.")
+    migrate_relationships(dc, mc, ms, state, discovery)
 
 
 if __name__ == "__main__":
