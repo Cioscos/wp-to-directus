@@ -1,0 +1,8 @@
+{
+  "name": "wp-to-directus",
+  "description": "Migrate WordPress content to Directus headless CMS via a resumable state-machine skill. Supports a bundled Docker test stack.",
+  "author": {
+    "name": "Cioscos",
+    "email": "claudio.ciccarone@dxc.com"
+  }
+}
