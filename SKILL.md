@@ -46,6 +46,104 @@ On every invocation, Claude MUST:
 5. If phase is `awaiting_restart`, **stop** — do NOT attempt to continue. Print the restart handshake message and return control to the user.
 6. Otherwise, re-read state and recurse to the next phase — but only if the just-completed phase advanced the `phase` field in the state file.
 
+## Per-phase router instructions
+
+When invoked, read `.claude/skills/wp-to-directus/state/.state.json`. Follow the per-phase instruction below for the current `phase` value, then re-read state and continue.
+
+### `init`
+- Ask the user: "Choose mode: (1) test [bundled Docker stack] or (2) external [your WP+Directus]?"
+- Update state.json: set `mode` to `"test"` or `"external"`, set `phase=env_check`.
+
+### `env_check`
+Run (replace PROJECT_DIR with the actual project root path):
+```
+cd <PROJECT_DIR> && export $(grep -v '^#' .env 2>/dev/null | xargs -d '\n' 2>/dev/null) ; \
+python3 .claude/skills/wp-to-directus/scripts/env_check.py \
+  --mode "$(python3 -c 'import json; print(json.load(open(".claude/skills/wp-to-directus/state/.state.json"))["mode"])')" \
+  --env-file .env \
+  --state-file .claude/skills/wp-to-directus/state/.state.json
+```
+On exit 0, state advances automatically to `mcp_install`. On non-zero, ask user to fix `.env` and re-invoke skill.
+
+### `mcp_install`
+Run:
+```
+cd <PROJECT_DIR> && python3 .claude/skills/wp-to-directus/scripts/mcp_install.py \
+  --env-file .env \
+  --mcp-file .mcp.json \
+  --state-file .claude/skills/wp-to-directus/state/.state.json
+```
+Script sets `phase=awaiting_restart` and prints the Italian handshake message. **STOP HERE.** Do NOT call any further tools this turn. Return control to the user.
+
+### `awaiting_restart`
+- If this phase is read AT SKILL INVOCATION (i.e., user just restarted and re-invoked), verify MCP tools are loaded. Claude Code exposes MCP tools under names like `mcp__<server>__<tool>`. Check your available tools list for names starting with `mcp__wordpress-mysql` or `mcp__directus-postgres`.
+- If MCP tools are NOT found: print "MCP tools not detected — verify Claude was restarted after `mcp_install`. State stays at `awaiting_restart`." and STOP.
+- If MCP tools ARE found: set `phase=docker_or_connect` in state.json and continue.
+
+### `docker_or_connect`
+- If `mode == "test"`: run `cd <PROJECT_DIR> && docker compose up -d` and wait ~25s for Directus to bootstrap. Ping Directus: `curl -s http://localhost:8055/server/ping` must return `pong`.
+- If `mode == "external"`: ping WP MySQL and Directus REST using credentials from .env (use env_check's ping logic or a one-shot script call).
+- On success: set state.json `checkpoints.docker_up=true`, `phase=discovery`.
+
+### `discovery`
+Run:
+```
+cd <PROJECT_DIR> && export $(grep -v '^#' .env | xargs -d '\n') ; \
+python3 .claude/skills/wp-to-directus/scripts/discover.py \
+  --state-file .claude/skills/wp-to-directus/state/.state.json \
+  --discovery-file .claude/skills/wp-to-directus/state/discovery.json \
+  $([ "$(jq -r .mode .claude/skills/wp-to-directus/state/.state.json)" = "test" ] && echo "--wp-docker-service wordpress_db")
+```
+Script advances `phase=schema` on completion.
+
+### `schema`
+Run:
+```
+cd <PROJECT_DIR> && export $(grep -v '^#' .env | xargs -d '\n') ; \
+python3 .claude/skills/wp-to-directus/scripts/schema.py \
+  --state-file .claude/skills/wp-to-directus/state/.state.json \
+  --discovery-file .claude/skills/wp-to-directus/state/discovery.json
+```
+Script advances `phase=migrate`.
+
+### `migrate`
+Run:
+```
+cd <PROJECT_DIR> && export $(grep -v '^#' .env | xargs -d '\n') ; \
+PYTHONUNBUFFERED=1 python3 .claude/skills/wp-to-directus/scripts/migrate.py \
+  --state-file .claude/skills/wp-to-directus/state/.state.json \
+  --mapping-file .claude/skills/wp-to-directus/state/mappings.json \
+  --discovery-file .claude/skills/wp-to-directus/state/discovery.json \
+  $([ "$(jq -r .mode .claude/skills/wp-to-directus/state/.state.json)" = "test" ] && echo "--wp-docker-service wordpress_db")
+```
+Script advances `phase=verify`. Long-running (minutes to tens of minutes per API-call budget).
+
+### `verify`
+Run:
+```
+cd <PROJECT_DIR> && export $(grep -v '^#' .env | xargs -d '\n') ; \
+python3 .claude/skills/wp-to-directus/scripts/verify.py \
+  --state-file .claude/skills/wp-to-directus/state/.state.json \
+  --verify-file .claude/skills/wp-to-directus/state/verify.json \
+  --discovery-file .claude/skills/wp-to-directus/state/discovery.json \
+  $([ "$(jq -r .mode .claude/skills/wp-to-directus/state/.state.json)" = "test" ] && echo "--wp-docker-service wordpress_db")
+```
+Script advances `phase=report`. Exit code non-zero means post/page counts mismatch (flag in report but continue).
+
+### `report`
+Run:
+```
+python3 .claude/skills/wp-to-directus/scripts/report.py \
+  --state-file .claude/skills/wp-to-directus/state/.state.json \
+  --discovery-file .claude/skills/wp-to-directus/state/discovery.json \
+  --verify-file .claude/skills/wp-to-directus/state/verify.json \
+  --output .claude/skills/wp-to-directus/state/MIGRATION_REPORT.md
+```
+Script advances `phase=done`.
+
+### `done`
+Print: `Migrazione completa. Report: .claude/skills/wp-to-directus/state/MIGRATION_REPORT.md`.
+
 ## First-time setup
 
 From project root:
@@ -96,7 +194,7 @@ Claude MUST NOT call any tool after this message in the same turn. The user perf
 
 - Each phase checks its checkpoint in `state.json` and skips completed work.
 - Within `migrate`, sub-checkpoint counters (`media_done_count`, `posts_done_count`, etc.) allow mid-batch resume.
-- `find_by_wp_id` lookups are used as a last-line idempotency check before any insert.
+- Idempotency is enforced via `MappingStore` — each insert checks `ms.get(collection, wp_id)` and skips if already migrated. `_rebuild_map` runs at the start of each phase to resync from Directus (so deleted `mappings.json` is recovered from `wp_original_id` field in Directus items).
 - Junction tables pre-check existing pairs to avoid duplicates.
 
 ## Critical pitfalls (unchanged — see scripts for implementation)
