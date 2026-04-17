@@ -205,6 +205,50 @@ CONTACT=$($WP wp post create \
 
 echo "Created Contact page: $CONTACT"
 
+echo "=== Registering custom post_type 'event' via must-use plugin ==="
+docker compose exec -T wordpress bash -c "mkdir -p /var/www/html/wp-content/mu-plugins && cat > /var/www/html/wp-content/mu-plugins/event-type.php <<'PHPEOF'
+<?php
+add_action('init', function() {
+    register_post_type('event', array(
+        'public' => true,
+        'label'  => 'Events',
+        'supports' => array('title', 'editor', 'author', 'thumbnail'),
+    ));
+    register_taxonomy('event_cat', 'event', array(
+        'public' => true,
+        'label' => 'Event Categories',
+        'hierarchical' => true,
+    ));
+});
+PHPEOF"
+
+echo "=== Creating 2 events ==="
+EVENT1=$($WP wp post create \
+  --post_type=event \
+  --post_title='Directus Community Meetup' \
+  --post_content='<p>Annual community meetup for Directus users and developers.</p>' \
+  --post_status=publish \
+  --post_author=1 \
+  --porcelain \
+  --allow-root)
+
+EVENT2=$($WP wp post create \
+  --post_type=event \
+  --post_title='Headless CMS Conference 2026' \
+  --post_content='<p>Multi-day conference covering headless CMS trends.</p>' \
+  --post_status=publish \
+  --post_author=2 \
+  --porcelain \
+  --allow-root)
+
+$WP wp term create event_cat "Community" --allow-root || true
+$WP wp term create event_cat "Conference" --allow-root || true
+$WP wp post term add $EVENT1 event_cat "Community" --allow-root || true
+$WP wp post term add $EVENT2 event_cat "Conference" --allow-root || true
+
+echo "=== Simulating active plugin registrations ==="
+$WP wp option update active_plugins '["hello-dolly/hello.php","my-tracker/main.php"]' --format=json --allow-root
+
 echo ""
 echo "=== Seeding Complete ==="
 echo "Posts created: 5 (4 published, 1 draft)"
