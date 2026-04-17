@@ -48,6 +48,16 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    out = json.loads(json.dumps(base))
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
 class StateStore:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -61,7 +71,8 @@ class StateStore:
             self._write(state)
             return state
         with self.path.open("r", encoding="utf-8") as f:
-            return json.load(f)
+            loaded = json.load(f)
+        return _deep_merge(INITIAL_STATE, loaded)
 
     def save(self, state: Dict[str, Any]) -> None:
         state["updated_at"] = _now()

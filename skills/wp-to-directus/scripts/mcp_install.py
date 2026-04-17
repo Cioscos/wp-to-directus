@@ -96,7 +96,7 @@ Claude deve essere riavviato per caricare MCP:
   2. Riavvia: `claude --continue` (oppure `--resume <session>`)
   3. Ri-invoca: /wp-to-directus
 
-Stato salvato in .claude/skills/wp-to-directus/state/.state.json.
+Stato salvato in state/.state.json (project root).
 Skill riprende automaticamente dalla fase successiva.
 ========================================
 """
