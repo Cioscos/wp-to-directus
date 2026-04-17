@@ -138,7 +138,9 @@ def main():
     discovery = json.loads(Path(args.discovery_file).read_text(encoding="utf-8"))
     verify = json.loads(Path(args.verify_file).read_text(encoding="utf-8"))
 
-    Path(args.output).write_text(render(state, discovery, verify), encoding="utf-8")
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(render(state, discovery, verify), encoding="utf-8")
 
     state["checkpoints"]["report_done"] = True
     state["phase"] = "done"

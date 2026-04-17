@@ -17,14 +17,14 @@ Execution is organised as a **state machine** with a sentinel `awaiting_restart`
 
 ## State machine
 
-State file: `.claude/skills/wp-to-directus/state/.state.json`
+State file: `state/.state.json` (relative to project root).
 
 Phases (in order):
 
 | # | Phase | Action | Script |
 |---|-------|--------|--------|
 | 1 | `init` | Create state.json, prompt for `MIGRATION_MODE` | SKILL.md |
-| 2 | `env_check` | Validate `.env`, prompt missing vars, ping connections | `scripts/env_check.py` |
+| 2 | `env_check` | Validate `.env`, prompt missing vars; ping connections (skipped in test mode) | `scripts/env_check.py` |
 | 3 | `mcp_install` | Generate `.mcp.json` (merge-safe) | `scripts/mcp_install.py` |
 | 4 | `awaiting_restart` | **STOP** — user must restart Claude | SKILL.md |
 | 5 | `docker_or_connect` | Sanity-check MCP available; `docker compose up -d` if mode=test | SKILL.md + scripts |
@@ -35,11 +35,13 @@ Phases (in order):
 | 10 | `report` | Generate `state/MIGRATION_REPORT.md` | `scripts/report.py` |
 | 11 | `done` | Print path to report | SKILL.md |
 
+All paths are relative to the **project root** (the directory where the user ran `setup.sh` and where `.env` / `docker-compose.yml` live). `setup.sh` copied scripts into `./scripts/` and created `./state/`.
+
 ## Router behaviour (read this when invoked)
 
 On every invocation, Claude MUST:
 
-1. Read `.claude/skills/wp-to-directus/state/.state.json`. If missing, treat as `phase=init`.
+1. Read `state/.state.json`. If missing, treat as `phase=init`.
 2. Look up the current phase in the table above.
 3. Execute the corresponding script (or SKILL.md-driven action) exactly once.
 4. Print a one-line status update.
@@ -48,30 +50,30 @@ On every invocation, Claude MUST:
 
 ## Per-phase router instructions
 
-When invoked, read `.claude/skills/wp-to-directus/state/.state.json`. Follow the per-phase instruction below for the current `phase` value, then re-read state and continue.
+When invoked, read `state/.state.json` from the project root. Follow the per-phase instruction below for the current `phase` value, then re-read state and continue.
 
 ### `init`
 - Ask the user: "Choose mode: (1) test [bundled Docker stack] or (2) external [your WP+Directus]?"
 - Update state.json: set `mode` to `"test"` or `"external"`, set `phase=env_check`.
 
 ### `env_check`
-Run (replace PROJECT_DIR with the actual project root path):
+Run (from the project root):
 ```
-cd <PROJECT_DIR> && export $(grep -v '^#' .env 2>/dev/null | xargs -d '\n' 2>/dev/null) ; \
-python3 .claude/skills/wp-to-directus/scripts/env_check.py \
-  --mode "$(python3 -c 'import json; print(json.load(open(".claude/skills/wp-to-directus/state/.state.json"))["mode"])')" \
+export $(grep -v '^#' .env 2>/dev/null | xargs -d '\n' 2>/dev/null) ; \
+python3 scripts/env_check.py \
+  --mode "$(python3 -c 'import json; print(json.load(open("state/.state.json"))["mode"])')" \
   --env-file .env \
-  --state-file .claude/skills/wp-to-directus/state/.state.json
+  --state-file state/.state.json
 ```
-On exit 0, state advances automatically to `mcp_install`. On non-zero, ask user to fix `.env` and re-invoke skill.
+In test mode, ping is intentionally skipped — services are not up yet. On exit 0, state advances to `mcp_install`. On non-zero, ask user to fix `.env` and re-invoke skill.
 
 ### `mcp_install`
 Run:
 ```
-cd <PROJECT_DIR> && python3 .claude/skills/wp-to-directus/scripts/mcp_install.py \
+python3 scripts/mcp_install.py \
   --env-file .env \
   --mcp-file .mcp.json \
-  --state-file .claude/skills/wp-to-directus/state/.state.json
+  --state-file state/.state.json
 ```
 Script sets `phase=awaiting_restart` and prints the Italian handshake message. **STOP HERE.** Do NOT call any further tools this turn. Return control to the user.
 
@@ -81,68 +83,68 @@ Script sets `phase=awaiting_restart` and prints the Italian handshake message. *
 - If MCP tools ARE found: set `phase=docker_or_connect` in state.json and continue.
 
 ### `docker_or_connect`
-- If `mode == "test"`: run `cd <PROJECT_DIR> && docker compose up -d` and wait ~25s for Directus to bootstrap. Ping Directus: `curl -s http://localhost:8055/server/ping` must return `pong`.
-- If `mode == "external"`: ping WP MySQL and Directus REST using credentials from .env (use env_check's ping logic or a one-shot script call).
+- If `mode == "test"`: run `docker compose up -d` and wait ~25s for Directus to bootstrap. Ping Directus: `curl -s http://localhost:8055/server/ping` must return `pong`. Also run `bash scripts/seed-wordpress.sh` if the seed has not been applied (idempotency: WP-CLI commands error out if objects already exist — safe to re-run).
+- If `mode == "external"`: ping WP MySQL and Directus REST using credentials from .env.
 - On success: set state.json `checkpoints.docker_up=true`, `phase=discovery`.
 
 ### `discovery`
 Run:
 ```
-cd <PROJECT_DIR> && export $(grep -v '^#' .env | xargs -d '\n') ; \
-python3 .claude/skills/wp-to-directus/scripts/discover.py \
-  --state-file .claude/skills/wp-to-directus/state/.state.json \
-  --discovery-file .claude/skills/wp-to-directus/state/discovery.json \
-  $([ "$(jq -r .mode .claude/skills/wp-to-directus/state/.state.json)" = "test" ] && echo "--wp-docker-service wordpress_db")
+export $(grep -v '^#' .env | xargs -d '\n') ; \
+python3 scripts/discover.py \
+  --state-file state/.state.json \
+  --discovery-file state/discovery.json \
+  $([ "$(jq -r .mode state/.state.json)" = "test" ] && echo "--wp-docker-service wordpress_db")
 ```
 Script advances `phase=schema` on completion.
 
 ### `schema`
 Run:
 ```
-cd <PROJECT_DIR> && export $(grep -v '^#' .env | xargs -d '\n') ; \
-python3 .claude/skills/wp-to-directus/scripts/schema.py \
-  --state-file .claude/skills/wp-to-directus/state/.state.json \
-  --discovery-file .claude/skills/wp-to-directus/state/discovery.json
+export $(grep -v '^#' .env | xargs -d '\n') ; \
+python3 scripts/schema.py \
+  --state-file state/.state.json \
+  --discovery-file state/discovery.json
 ```
 Script advances `phase=migrate`.
 
 ### `migrate`
 Run:
 ```
-cd <PROJECT_DIR> && export $(grep -v '^#' .env | xargs -d '\n') ; \
-PYTHONUNBUFFERED=1 python3 .claude/skills/wp-to-directus/scripts/migrate.py \
-  --state-file .claude/skills/wp-to-directus/state/.state.json \
-  --mapping-file .claude/skills/wp-to-directus/state/mappings.json \
-  --discovery-file .claude/skills/wp-to-directus/state/discovery.json \
-  $([ "$(jq -r .mode .claude/skills/wp-to-directus/state/.state.json)" = "test" ] && echo "--wp-docker-service wordpress_db")
+export $(grep -v '^#' .env | xargs -d '\n') ; \
+PYTHONUNBUFFERED=1 python3 scripts/migrate.py \
+  --state-file state/.state.json \
+  --mapping-file state/mappings.json \
+  --discovery-file state/discovery.json \
+  $([ "$(jq -r .mode state/.state.json)" = "test" ] && echo "--wp-docker-service wordpress_db")
 ```
 Script advances `phase=verify`. Long-running (minutes to tens of minutes per API-call budget).
 
 ### `verify`
 Run:
 ```
-cd <PROJECT_DIR> && export $(grep -v '^#' .env | xargs -d '\n') ; \
-python3 .claude/skills/wp-to-directus/scripts/verify.py \
-  --state-file .claude/skills/wp-to-directus/state/.state.json \
-  --verify-file .claude/skills/wp-to-directus/state/verify.json \
-  --discovery-file .claude/skills/wp-to-directus/state/discovery.json \
-  $([ "$(jq -r .mode .claude/skills/wp-to-directus/state/.state.json)" = "test" ] && echo "--wp-docker-service wordpress_db")
+export $(grep -v '^#' .env | xargs -d '\n') ; \
+python3 scripts/verify.py \
+  --state-file state/.state.json \
+  --verify-file state/verify.json \
+  --discovery-file state/discovery.json \
+  $([ "$(jq -r .mode state/.state.json)" = "test" ] && echo "--wp-docker-service wordpress_db")
 ```
 Script advances `phase=report`. Exit code non-zero means post/page counts mismatch (flag in report but continue).
 
 ### `report`
 Run:
 ```
-python3 .claude/skills/wp-to-directus/scripts/report.py \
-  --state-file .claude/skills/wp-to-directus/state/.state.json \
-  --discovery-file .claude/skills/wp-to-directus/state/discovery.json \
-  --verify-file .claude/skills/wp-to-directus/state/verify.json \
-  --output .claude/skills/wp-to-directus/state/MIGRATION_REPORT.md
+python3 scripts/report.py \
+  --state-file state/.state.json \
+  --discovery-file state/discovery.json \
+  --verify-file state/verify.json \
+  --output state/MIGRATION_REPORT.md
 ```
 Script advances `phase=done`.
 
 ### `done`
-Print: `Migrazione completa. Report: .claude/skills/wp-to-directus/state/MIGRATION_REPORT.md`.
+Print: `Migrazione completa. Report: state/MIGRATION_REPORT.md`.
 
 ## First-time setup
 
@@ -188,6 +190,8 @@ AZIONE MANUALE RICHIESTA
   3. Ri-invoca: /wp-to-directus
 ```
 
+State is saved in `state/.state.json` under the project root — the skill resumes automatically from the next phase on re-invocation.
+
 Claude MUST NOT call any tool after this message in the same turn. The user performs the restart. On next invocation, the sanity check in `docker_or_connect` confirms MCP tools are loaded and the skill resumes.
 
 ## Resumability
@@ -209,4 +213,4 @@ Claude MUST NOT call any tool after this message in the same turn. The user perf
 
 ## Output
 
-After `done`, the report is at `.claude/skills/wp-to-directus/state/MIGRATION_REPORT.md` (copied to `MIGRATION_REPORT.md` at project root if you prefer — the script writes wherever `--output` points).
+After `done`, the report is at `state/MIGRATION_REPORT.md` (under the project root — the script writes wherever `--output` points).

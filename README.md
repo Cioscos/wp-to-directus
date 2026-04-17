@@ -39,7 +39,7 @@ The skill will guide you through the entire migration. State is persisted in `.c
 docker compose up -d
 
 # Seed WordPress with sample content
-bash .claude/skills/wp-to-directus/skills/wp-to-directus/scripts/seed-wordpress.sh
+bash scripts/seed-wordpress.sh
 
 # Invoke the skill
 /wp-to-directus

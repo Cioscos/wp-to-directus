@@ -93,20 +93,21 @@ def prompt_missing(env: dict, required: list) -> dict:
 
 
 def ping_all(env: dict, mode: str) -> list:
+    # In test mode the Docker stack is started later (phase `docker_or_connect`),
+    # so services are not reachable yet — skip ping and only validate env vars.
+    if mode == "test":
+        return []
     errors = []
-    # WP MySQL — in test mode use docker compose exec (local mysql client not required).
-    docker_service = "wordpress_db" if mode == "test" else None
     mc = MySQLClient(
         host=env.get("WP_DB_HOST", "localhost"),
         port=int(env.get("WP_DB_PORT", "3306") or "3306"),
         user=env.get("WP_DB_USER", ""),
         password=env.get("WP_DB_PASSWORD", ""),
         database=env.get("WP_DB_NAME", ""),
-        docker_service=docker_service,
+        docker_service=None,
     )
     if not mc.ping():
         errors.append("WP MySQL ping failed")
-    # Directus REST
     dc = DirectusClient(env.get("DIRECTUS_URL", ""), env.get("DIRECTUS_ADMIN_TOKEN", ""))
     if not dc.ping():
         errors.append("Directus REST ping failed")

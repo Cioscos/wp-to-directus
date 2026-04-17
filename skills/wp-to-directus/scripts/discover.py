@@ -82,14 +82,16 @@ def scan_custom_taxonomies(mc: MySQLClient) -> list:
 def scan_meta_keys(mc: MySQLClient) -> list:
     rows = mc.query(
         "SELECT meta_key, COUNT(*) FROM wp_postmeta "
-        "WHERE meta_key NOT LIKE '\\_%' ESCAPE '\\' "
+        "WHERE meta_key NOT LIKE '|_%' ESCAPE '|' "
         "GROUP BY meta_key ORDER BY COUNT(*) DESC LIMIT 100;"
     )
     return [{"key": r[0], "count": int(r[1])} for r in rows]
 
 
 def scan_non_core_tables(mc: MySQLClient) -> list:
-    rows = mc.query("SHOW TABLES LIKE 'wp\\_%';")
+    # SHOW TABLES LIKE does not accept ESCAPE; use doubled backslash so the
+    # MySQL string literal yields `\_`, which LIKE treats as a literal `_`.
+    rows = mc.query(r"SHOW TABLES LIKE 'wp\\_%';")
     return sorted(r[0] for r in rows if r and r[0] not in CORE_TABLES)
 
 
