@@ -94,13 +94,15 @@ def prompt_missing(env: dict, required: list) -> dict:
 
 def ping_all(env: dict, mode: str) -> list:
     errors = []
-    # WP MySQL
+    # WP MySQL — in test mode use docker compose exec (local mysql client not required).
+    docker_service = "wordpress_db" if mode == "test" else None
     mc = MySQLClient(
         host=env.get("WP_DB_HOST", "localhost"),
         port=int(env.get("WP_DB_PORT", "3306") or "3306"),
         user=env.get("WP_DB_USER", ""),
         password=env.get("WP_DB_PASSWORD", ""),
         database=env.get("WP_DB_NAME", ""),
+        docker_service=docker_service,
     )
     if not mc.ping():
         errors.append("WP MySQL ping failed")

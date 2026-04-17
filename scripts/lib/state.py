@@ -80,7 +80,7 @@ class StateStore:
     def append_error(self, **kw) -> None:
         state = self.load()
         entry = {"timestamp": _now(), **kw}
-        state["errors"].append(entry)
+        state.setdefault("errors", []).append(entry)
         self.save(state)
 
     def _write(self, state: Dict[str, Any]) -> None:
