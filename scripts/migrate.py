@@ -83,6 +83,48 @@ def migrate_taxonomy(dc, mc, ms, state, taxonomy, collection, subphase_key):
     state.save(st)
 
 
+def migrate_media(dc, mc, state):
+    st = state.load()
+    print("=== Media ===")
+    wp_host = os.environ.get("WP_SITE_URL", "")
+    wp_internal = os.environ.get("WP_INTERNAL_URL", "")
+
+    # rebuild file title -> uuid
+    files = dc.get("/files?fields=id,title&limit=-1") or []
+    titles = {f["title"]: f["id"] for f in files if f.get("title")}
+
+    rows = mc.query(
+        "SELECT ID, post_title, guid, post_mime_type FROM wp_posts "
+        "WHERE post_type='attachment' ORDER BY ID;"
+    )
+    done_count = st["migrate_subphase"]["media_done_count"]
+    new_count = 0
+    for i, row in enumerate(rows):
+        wp_id = int(row[0])
+        title = row[1]
+        if title in titles:
+            continue
+        if i < done_count:
+            continue
+        url = row[2]
+        if wp_host and wp_internal:
+            url = url.replace(wp_host, wp_internal)
+        try:
+            d = dc.post("/files/import", {"url": url, "data": {"title": title}})
+            if d:
+                titles[title] = d["id"]
+                new_count += 1
+                print(f"  + {title} (WP:{wp_id} -> D:{d['id']})")
+        except RuntimeError as e:
+            state.append_error(phase="migrate", subphase="media",
+                               wp_id=wp_id, error=str(e)[:200], retries=3)
+            print(f"  X {title} (WP:{wp_id}) FAILED: {str(e)[:80]}")
+        st2 = state.load()
+        st2["migrate_subphase"]["media_done_count"] = i + 1
+        state.save(st2)
+    print(f"  = {new_count} imported, {len(titles)} total in Directus")
+
+
 def build_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--state-file", required=True)
@@ -114,6 +156,7 @@ def main():
     migrate_authors(dc, mc, ms, state)
     migrate_taxonomy(dc, mc, ms, state, "category", "categories", "categories_done")
     migrate_taxonomy(dc, mc, ms, state, "post_tag", "tags", "tags_done")
+    migrate_media(dc, mc, state)
 
     # remaining phases added in next tasks
 
