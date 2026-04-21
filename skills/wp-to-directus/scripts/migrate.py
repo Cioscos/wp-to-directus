@@ -16,6 +16,8 @@ import os
 import sys
 from pathlib import Path
 
+import requests
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from lib.state import StateStore
@@ -23,6 +25,71 @@ from lib.directus_api import DirectusClient
 from lib.wp_mysql import MySQLClient
 from lib.mapping import MappingStore
 from lib.collections import _pluralize
+
+IMAGE_MAGIC = (
+    b"\x89PNG\r\n\x1a\n",  # PNG
+    b"\xff\xd8\xff",  # JPEG
+    b"GIF87a",
+    b"GIF89a",
+    b"RIFF",  # WebP (further checks below)
+    b"<svg",
+    b"<?xml",  # SVG with XML prolog
+    b"BM",  # BMP
+    b"II*\x00",  # TIFF LE
+    b"MM\x00*",  # TIFF BE
+)
+
+
+def _looks_like_image(head: bytes, content_type: str, wp_mime: str) -> bool:
+    """Guess whether downloaded bytes are a real image.
+
+    Rejects WordPress install.php HTML that gets served when a stale
+    docker-proxy mapping routes requests to the wrong container.
+    """
+    if head.startswith(b"<!DOCTYPE") or b"<html" in head[:200].lower():
+        return False
+    if content_type.startswith("image/") or content_type == "image/svg+xml":
+        return True
+    if wp_mime and wp_mime.startswith("image/"):
+        return True
+    for magic in IMAGE_MAGIC:
+        if head.startswith(magic):
+            return True
+    return False
+
+
+def _validate_media_url(url: str, wp_mime: str, timeout: int = 10) -> tuple[bool, str]:
+    """HEAD + small GET range to check that `url` returns a real image.
+
+    Returns (ok, reason). On failure, reason is a short human-readable string
+    suitable for state.append_error.
+    """
+    try:
+        head = requests.head(url, allow_redirects=True, timeout=timeout)
+    except requests.RequestException as e:
+        return False, f"HEAD failed: {e}"
+    if head.status_code != 200:
+        return False, f"HEAD status {head.status_code}"
+    ct = (head.headers.get("Content-Type") or "").lower()
+    if "html" in ct:
+        return False, f"HEAD returned Content-Type={ct!r} (likely install.php)"
+    cl = head.headers.get("Content-Length")
+    if cl and cl.isdigit() and int(cl) < 256:
+        return False, f"Content-Length={cl} too small for an image"
+    try:
+        sniff = requests.get(
+            url,
+            stream=True,
+            timeout=timeout,
+            headers={"Range": "bytes=0-255"},
+        )
+        body = sniff.raw.read(256) if sniff.status_code in (200, 206) else b""
+        sniff.close()
+    except requests.RequestException as e:
+        return False, f"GET range failed: {e}"
+    if not _looks_like_image(body, ct, wp_mime or ""):
+        return False, f"body does not look like an image (head={body[:16]!r}, ct={ct!r})"
+    return True, "ok"
 
 os.environ["PYTHONIOENCODING"] = "utf-8"
 if hasattr(sys.stdout, "reconfigure"):
@@ -99,6 +166,7 @@ def migrate_media(dc, mc, state):
     )
     done_count = st["migrate_subphase"]["media_done_count"]
     new_count = 0
+    skipped = 0
     for i, row in enumerate(rows):
         wp_id = int(row[0])
         title = row[1]
@@ -107,8 +175,27 @@ def migrate_media(dc, mc, state):
         if i < done_count:
             continue
         url = row[2]
+        wp_mime = row[3] if len(row) > 3 else ""
         if wp_host and wp_internal:
             url = url.replace(wp_host, wp_internal)
+
+        # Pre-flight: reject URLs that would store install.php HTML as an image.
+        ok, reason = _validate_media_url(url, wp_mime)
+        if not ok:
+            skipped += 1
+            state.append_error(
+                phase="migrate",
+                subphase="media.validation_failed",
+                wp_id=wp_id,
+                error=f"skip {title}: {reason[:180]}",
+                retries=0,
+            )
+            print(f"  ! SKIP {title} (WP:{wp_id}) — {reason[:120]}")
+            st2 = state.load()
+            st2["migrate_subphase"]["media_done_count"] = i + 1
+            state.save(st2)
+            continue
+
         try:
             d = dc.post("/files/import", {"url": url, "data": {"title": title}})
             if d:
@@ -122,7 +209,7 @@ def migrate_media(dc, mc, state):
         st2 = state.load()
         st2["migrate_subphase"]["media_done_count"] = i + 1
         state.save(st2)
-    print(f"  = {new_count} imported, {len(titles)} total in Directus")
+    print(f"  = {new_count} imported, {skipped} skipped (bad content), {len(titles)} total")
 
 
 def _meta_value(mc, post_id, key):
@@ -395,7 +482,64 @@ def build_parser():
     ap.add_argument("--mapping-file", required=True)
     ap.add_argument("--discovery-file", required=True)
     ap.add_argument("--wp-docker-service", default=None)
+    ap.add_argument(
+        "--redownload-corrupt",
+        action="store_true",
+        help="Scan Directus files, delete those whose content is HTML or tiny, "
+        "reset media_done_count so a rerun re-imports them cleanly.",
+    )
     return ap
+
+
+def cleanup_corrupt_media(dc: DirectusClient, state) -> int:
+    """Remove Directus files whose stored content is HTML or suspiciously small.
+
+    Typical cause: wp-to-directus downloaded install.php HTML because a stale
+    docker-proxy port mapping routed WP asset URLs to the wrong container.
+
+    Returns number of files deleted.
+    """
+    print("=== Cleanup corrupt media ===")
+    base = os.environ["DIRECTUS_URL"].rstrip("/")
+    token = os.environ["DIRECTUS_ADMIN_TOKEN"]
+    files = dc.get("/files?fields=id,title,type,filesize&limit=-1") or []
+    deleted = 0
+    for f in files:
+        ftype = (f.get("type") or "").lower()
+        fsize = int(f.get("filesize") or 0)
+        suspicious = False
+        reason = ""
+        if "html" in ftype:
+            suspicious = True
+            reason = f"type={ftype}"
+        elif 0 < fsize < 1024:
+            # Fetch a few bytes to be sure.
+            try:
+                r = requests.get(
+                    f"{base}/assets/{f['id']}?access_token={token}",
+                    timeout=10,
+                    stream=True,
+                )
+                head = r.raw.read(256) if r.status_code == 200 else b""
+                r.close()
+                if not _looks_like_image(head, ftype, ""):
+                    suspicious = True
+                    reason = f"tiny ({fsize}B) non-image"
+            except requests.RequestException:
+                pass
+        if suspicious:
+            try:
+                dc._request("DELETE", f"/files/{f['id']}")
+                deleted += 1
+                print(f"  - deleted {f['title']} ({f['id']}) — {reason}")
+            except RuntimeError as e:
+                print(f"  X failed to delete {f['id']}: {e}")
+    # Reset the media counter so the next migrate_media re-imports everything missing.
+    st = state.load()
+    st["migrate_subphase"]["media_done_count"] = 0
+    state.save(st)
+    print(f"  = removed {deleted} corrupt files; media_done_count reset to 0")
+    return deleted
 
 
 def _clients(args):
@@ -416,6 +560,12 @@ def main():
     state = StateStore(Path(args.state_file))
     ms = MappingStore(Path(args.mapping_file))
     mc, dc = _clients(args)
+
+    if args.redownload_corrupt:
+        cleanup_corrupt_media(dc, state)
+        # Do not continue the rest of the pipeline; operator should re-invoke skill.
+        print("Cleanup done. Re-invoca la skill per riscaricare i media puliti.")
+        return
 
     migrate_authors(dc, mc, ms, state)
     migrate_taxonomy(dc, mc, ms, state, "category", "categories", "categories_done")

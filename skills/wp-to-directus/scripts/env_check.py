@@ -13,6 +13,8 @@ import os
 import sys
 from pathlib import Path
 
+import requests
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = SCRIPT_DIR.parent.parent.parent.parent   # project root from .claude/skills/wp-to-directus/scripts
 if not (PROJECT_DIR / "docker-compose.yml").exists():
@@ -92,6 +94,40 @@ def prompt_missing(env: dict, required: list) -> dict:
     return env
 
 
+def check_wp_rest(site_url: str) -> str | None:
+    """Probe WP_SITE_URL/wp-json/. Return None if valid, else error message.
+
+    Detects the "install.php served as main page" failure mode caused by stale
+    docker-proxy port mappings — those return HTML containing "WordPress &rsaquo;
+    Installation", not the REST routes JSON.
+    """
+    if not site_url:
+        return "WP_SITE_URL non impostato"
+    url = site_url.rstrip("/") + "/wp-json/"
+    try:
+        r = requests.get(url, timeout=10, allow_redirects=True)
+    except requests.RequestException as e:
+        return f"WP REST {url} non raggiungibile: {e}"
+    ct = (r.headers.get("Content-Type") or "").lower()
+    body = r.text[:400]
+    if "text/html" in ct or "WordPress &rsaquo; Installation" in body or "<html" in body.lower():
+        return (
+            f"WP REST {url} ha restituito HTML (probabile install.php per stale "
+            "docker-proxy). Esegui 'docker compose down && docker compose up -d' "
+            "oppure cambia la host port in docker-compose.yml (es. 8080 -> 8090) "
+            "e aggiorna WP_SITE_URL."
+        )
+    if r.status_code != 200:
+        return f"WP REST {url} status {r.status_code}"
+    try:
+        payload = r.json()
+    except ValueError:
+        return f"WP REST {url} body non è JSON"
+    if "routes" not in payload and "namespaces" not in payload:
+        return f"WP REST {url} JSON non contiene 'routes'/'namespaces'"
+    return None
+
+
 def ping_all(env: dict, mode: str) -> list:
     # In test mode the Docker stack is started later (phase `docker_or_connect`),
     # so services are not reachable yet — skip ping and only validate env vars.
@@ -111,6 +147,9 @@ def ping_all(env: dict, mode: str) -> list:
     dc = DirectusClient(env.get("DIRECTUS_URL", ""), env.get("DIRECTUS_ADMIN_TOKEN", ""))
     if not dc.ping():
         errors.append("Directus REST ping failed")
+    wp_err = check_wp_rest(env.get("WP_SITE_URL", ""))
+    if wp_err:
+        errors.append(wp_err)
     return errors
 
 
