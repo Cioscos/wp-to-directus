@@ -360,6 +360,123 @@ def migrate_pages(dc, mc, ms, state):
                                        wp_id=wp_id, error=str(e)[:200], retries=3)
 
 
+def migrate_site_settings(dc, state, discovery):
+    """Populate the site_settings singleton from discovery.site_options.
+
+    Idempotent: if a row with id=1 exists, PATCH; otherwise POST. Skip
+    entirely on re-run when checkpoint already set (allows `--redownload-corrupt`
+    and partial reruns not to thrash unchanged fields).
+    """
+    st = state.load()
+    if st["migrate_subphase"].get("site_settings_done"):
+        print("=== Site settings: skip (done) ==="); return
+    print("=== Site settings ===")
+    opts = discovery.get("site_options") or {}
+    if not opts:
+        print("  ~ no wp_options discovered, skipping")
+        st2 = state.load()
+        st2["migrate_subphase"]["site_settings_done"] = True
+        state.save(st2)
+        return
+
+    data = {
+        "blogname": opts.get("blogname", "") or "",
+        "blogdescription": opts.get("blogdescription", "") or "",
+        "siteurl": opts.get("siteurl", "") or "",
+        "home_url": opts.get("home", "") or "",
+    }
+
+    existing = dc.get("/items/site_settings?limit=1") or []
+    if existing:
+        row_id = existing[0]["id"]
+        try:
+            dc.patch(f"/items/site_settings/{row_id}", data)
+            print(f"  ~ updated site_settings id={row_id} ({data['blogname']!r})")
+        except RuntimeError as e:
+            state.append_error(phase="migrate", subphase="site_settings",
+                               error=str(e)[:200], retries=0)
+            print(f"  X PATCH failed: {str(e)[:80]}")
+    else:
+        try:
+            d = dc.post("/items/site_settings", data)
+            if d:
+                print(f"  + created site_settings id={d['id']} ({data['blogname']!r})")
+        except RuntimeError as e:
+            state.append_error(phase="migrate", subphase="site_settings",
+                               error=str(e)[:200], retries=0)
+            print(f"  X POST failed: {str(e)[:80]}")
+
+    st2 = state.load()
+    st2["migrate_subphase"]["site_settings_done"] = True
+    state.save(st2)
+
+
+def migrate_nav_menus(dc, state, discovery):
+    """Populate the navigation collection from discovery.nav_menus.
+
+    One row per WP menu. Idempotent via wp_original_id. Items are stored
+    as a JSON array so the downstream frontend can render the whole menu
+    in a single read.
+    """
+    st = state.load()
+    if st["migrate_subphase"].get("nav_menus_done"):
+        print("=== Navigation menus: skip (done) ==="); return
+    print("=== Navigation menus ===")
+    menus = discovery.get("nav_menus") or []
+    if not menus:
+        print("  ~ no WP nav menus discovered, skipping")
+        st2 = state.load()
+        st2["migrate_subphase"]["nav_menus_done"] = True
+        state.save(st2)
+        return
+
+    existing = dc.get("/items/navigation?fields=id,wp_original_id&limit=-1") or []
+    by_wp_id = {int(r["wp_original_id"]): r["id"] for r in existing if r.get("wp_original_id")}
+
+    for menu in menus:
+        wp_id = int(menu["term_id"])
+        name = menu.get("name") or f"menu-{wp_id}"
+        slug = name.lower().replace(" ", "-")
+        items_payload = [
+            {
+                "label": it.get("label") or "",
+                "url": it.get("url") or "",
+                "order": int(it.get("order") or 0),
+                "parent": int(it.get("parent") or 0),
+                "wp_id": int(it.get("wp_id") or 0),
+            }
+            for it in (menu.get("items") or [])
+        ]
+        data = {
+            "name": name,
+            "slug": slug,
+            "items": items_payload,
+            "wp_original_id": wp_id,
+        }
+        if wp_id in by_wp_id:
+            row_id = by_wp_id[wp_id]
+            try:
+                dc.patch(f"/items/navigation/{row_id}", data)
+                print(f"  ~ updated {name} (WP:{wp_id} -> D:{row_id}, {len(items_payload)} items)")
+            except RuntimeError as e:
+                state.append_error(phase="migrate", subphase="nav_menus",
+                                   wp_id=wp_id, error=str(e)[:200], retries=0)
+                print(f"  X PATCH {name} failed: {str(e)[:80]}")
+        else:
+            try:
+                d = dc.post("/items/navigation", data)
+                if d:
+                    print(f"  + {name} (WP:{wp_id} -> D:{d['id']}, {len(items_payload)} items)")
+            except RuntimeError as e:
+                state.append_error(phase="migrate", subphase="nav_menus",
+                                   wp_id=wp_id, error=str(e)[:200], retries=0)
+                print(f"  X POST {name} failed: {str(e)[:80]}")
+
+    st2 = state.load()
+    st2["migrate_subphase"]["nav_menus_done"] = True
+    state.save(st2)
+
+
 def migrate_custom_post_types(dc, mc, ms, state, discovery):
     print("=== Custom post_types ===")
     st = state.load()
@@ -577,6 +694,8 @@ def main():
     import json
     discovery = json.loads(Path(args.discovery_file).read_text(encoding="utf-8"))
     migrate_custom_post_types(dc, mc, ms, state, discovery)
+    migrate_site_settings(dc, state, discovery)
+    migrate_nav_menus(dc, state, discovery)
     migrate_relationships(dc, mc, ms, state, discovery)
 
 
