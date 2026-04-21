@@ -30,6 +30,8 @@ INITIAL_STATE: Dict[str, Any] = {
         "posts_done_count": 0,
         "pages_done_count": 0,
         "custom_types_done": [],
+        "site_settings_done": False,
+        "nav_menus_done": False,
         "relationships_done": False,
     },
     "discovery": {

@@ -206,6 +206,84 @@ def custom_taxonomy_def(taxonomy: str):
     }
 
 
+def navigation_def():
+    """WP nav menus. One row per menu. `items` holds the ordered link list."""
+    return {
+        "collection": "navigation",
+        "meta": {
+            "icon": "menu",
+            "note": "Migrated from WordPress nav_menu taxonomy + nav_menu_item posts",
+        },
+        "schema": {},
+        "fields": [
+            _id_field(),
+            {
+                "field": "name",
+                "type": "string",
+                "meta": {"interface": "input"},
+                "schema": {"max_length": 255},
+            },
+            {
+                "field": "slug",
+                "type": "string",
+                "meta": {"interface": "input"},
+                "schema": {"max_length": 255},
+            },
+            {
+                "field": "items",
+                "type": "json",
+                "meta": {
+                    "interface": "input-code",
+                    "options": {"language": "json"},
+                    "note": "Array of {label, url, order, parent, wp_id}",
+                },
+                "schema": {},
+            },
+            _wp_id_field(),
+        ],
+    }
+
+
+def site_settings_def():
+    """Singleton-in-practice: frontends read the row with id=1."""
+    return {
+        "collection": "site_settings",
+        "meta": {
+            "icon": "settings",
+            "singleton": True,
+            "note": "Migrated from WordPress wp_options (blogname, blogdescription, ...)",
+        },
+        "schema": {},
+        "fields": [
+            _id_field(),
+            {
+                "field": "blogname",
+                "type": "string",
+                "meta": {"interface": "input"},
+                "schema": {"max_length": 255},
+            },
+            {
+                "field": "blogdescription",
+                "type": "text",
+                "meta": {"interface": "input-multiline"},
+                "schema": {},
+            },
+            {
+                "field": "siteurl",
+                "type": "string",
+                "meta": {"interface": "input"},
+                "schema": {"max_length": 500},
+            },
+            {
+                "field": "home_url",
+                "type": "string",
+                "meta": {"interface": "input"},
+                "schema": {"max_length": 500},
+            },
+        ],
+    }
+
+
 def _pluralize(name: str) -> str:
     n = name.lower().strip()
     if n.endswith("s"):

@@ -16,7 +16,8 @@ from lib.directus_api import DirectusClient
 from lib.state import StateStore
 from lib.collections import (
     authors_def, categories_def, tags_def, posts_def, pages_def,
-    junction_def, custom_post_type_def, custom_taxonomy_def, _pluralize,
+    junction_def, custom_post_type_def, custom_taxonomy_def,
+    navigation_def, site_settings_def, _pluralize,
 )
 
 
@@ -119,7 +120,8 @@ def main():
 
     print("=== Core collections ===")
     for defn in (authors_def(), categories_def(), tags_def(),
-                 posts_def(), pages_def()):
+                 posts_def(), pages_def(),
+                 navigation_def(), site_settings_def()):
         ensure_collection(dc, defn)
 
     print("=== Core junctions ===")
@@ -144,6 +146,7 @@ def main():
     if args.public_read:
         print("=== Public read permissions ===")
         public_collections = ["authors", "categories", "tags", "posts", "pages",
+                              "navigation", "site_settings",
                               "posts_categories", "posts_tags", "directus_files"]
         for cpt in discovery.get("custom_post_types", []):
             public_collections.append(_pluralize(cpt["post_type"]))
