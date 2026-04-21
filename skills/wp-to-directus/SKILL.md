@@ -85,6 +85,9 @@ Script sets `phase=awaiting_restart` and prints the Italian handshake message. *
 ### `docker_or_connect`
 - If `mode == "test"`: run `docker compose up -d` and wait ~25s for Directus to bootstrap. Ping Directus: `curl -s http://localhost:8055/server/ping` must return `pong`. Also run `bash scripts/seed-wordpress.sh` if the seed has not been applied (idempotency: WP-CLI commands error out if objects already exist — safe to re-run).
 - If `mode == "external"`: ping WP MySQL and Directus REST using credentials from .env.
+- **WP REST preflight (both modes):** after the Directus ping succeeds, also `curl -s "$WP_SITE_URL/wp-json/" | head -c 200`. The response MUST be valid JSON containing `"routes"`. If the body contains `WordPress &rsaquo; Installation` or `Content-Type: text/html`, abort with:
+  > `ERRORE: WP_SITE_URL serve install.php — probabile stale docker-proxy. Esegui "docker compose down && docker compose up -d" o cambia la host port in docker-compose.yml (es. 8080 -> 8090) e aggiorna WP_SITE_URL. Stato resta docker_or_connect.`
+  Do this BEFORE advancing phase so migrations don't download install.php as "images". A fresh `docker compose down` typically clears the stale mapping.
 - On success: set state.json `checkpoints.docker_up=true`, `phase=discovery`.
 
 ### `discovery`
@@ -104,8 +107,11 @@ Run:
 export $(grep -v '^#' .env | xargs -d '\n') ; \
 python3 scripts/schema.py \
   --state-file state/.state.json \
-  --discovery-file state/discovery.json
+  --discovery-file state/discovery.json \
+  $([ "$(jq -r .mode state/.state.json)" = "test" ] && echo "--public-read")
 ```
+`--public-read` grants unauthenticated read on migrated collections + `directus_files`, so a downstream frontend (`fe-from-migration`) can render without shipping an admin token. Default-on only in `test` mode; for `external` production deployments, pass it explicitly if you want public APIs.
+
 Script advances `phase=migrate`.
 
 ### `migrate`
